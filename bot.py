@@ -1,3 +1,4 @@
+import io
 import os
 import requests
 import yfinance as yf
@@ -7,14 +8,16 @@ from google import genai
 from google.genai import types
 
 # ==========================================
-# 1. 환경변수(GitHub Secrets) 및 리스크 설정
+# 1. 환경변수(GitHub Secrets) 및 리스크·필터 설정
 # ==========================================
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
-RISK_PER_TRADE_PCT = 1.5   # 1회 매매당 총 시드 대비 최대 손실 허용치 (%)
-MAX_POSITION_PCT = 30.0    # 단일 종목 최대 투입 비중 상한 (%)
+RISK_PER_TRADE_PCT = 1.5        # 1회 매매당 총 시드 대비 최대 손실 허용치 (%)
+MAX_POSITION_PCT = 30.0         # 단일 종목 최대 투입 비중 상한 (%)
+MIN_ATR_PCT = 2.5               # 최소 일일 변동성 (ATR%) — 2.5% 미만 저변동성 종목 배제
+MIN_AVG_DOLLAR_VOL = 50_000_000 # 최소 일평균 거래대금 (5,000만 달러 이상)
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -48,17 +51,49 @@ def check_market_regime() -> tuple[str, str]:
         print(f"시장 레짐 확인 오류: {e}")
         return "TREND", "레짐 확인 불가 (기본 추세 모드)"
 
-def get_dynamic_universe() -> list[str]:
-    """[영구기관 엔진] 공식 S&P 500 오픈소스 CSV에서 전 종목 자동 수집 (실패 시 해당 턴 스킵)"""
-    url = "https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv"
-    try:
-        df = pd.read_csv(url)
-        tickers = df["Symbol"].str.replace(".", "-", regex=False).dropna().unique().tolist()
-        if len(tickers) > 400:
-            return sorted(tickers)
-    except Exception as e:
-        print(f"S&P 500 CSV 로드 오류 (이번 턴 스킵): {e}")
+def fetch_wiki_tickers(url: str, col_candidates: tuple[str, ...]) -> list[str]:
+    """위키피디아 지수 구성종목 테이블에서 티커 자동 파싱"""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    res = requests.get(url, headers=headers, timeout=15)
+    res.raise_for_status()
+    tables = pd.read_html(io.StringIO(res.text))
+    for tbl in tables:
+        for col in col_candidates:
+            if col in tbl.columns:
+                raw = tbl[col].astype(str).str.strip().str.replace(".", "-", regex=False)
+                tickers = [t for t in raw.dropna().unique().tolist() if 1 <= len(t) <= 6 and t.replace("-", "").isalpha()]
+                if len(tickers) >= 50:
+                    return tickers
     return []
+
+def get_dynamic_universe() -> list[str]:
+    """[영구기관 엔진] S&P 500 + 나스닥 100 + S&P 400(중형주) 자동 수집 및 중복 제거 (~900종목)"""
+    combined = set()
+
+    # 1. S&P 500 (공식 오픈소스 CSV)
+    try:
+        df_sp500 = pd.read_csv("https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv")
+        combined.update(df_sp500["Symbol"].str.replace(".", "-", regex=False).dropna().unique().tolist())
+    except Exception as e:
+        print(f"S&P 500 로드 오류: {e}")
+
+    # 2. 나스닥 100 (고베타 테크 주도주)
+    try:
+        ndx = fetch_wiki_tickers("https://en.wikipedia.org/wiki/Nasdaq-100", ("Ticker", "Symbol"))
+        combined.update(ndx)
+    except Exception as e:
+        print(f"나스닥 100 로드 오류: {e}")
+
+    # 3. S&P 400 MidCap (흑자 검증 고성장 중형주)
+    try:
+        sp400 = fetch_wiki_tickers("https://en.wikipedia.org/wiki/List_of_S%26P_400_companies", ("Symbol", "Ticker"))
+        combined.update(sp400)
+    except Exception as e:
+        print(f"S&P 400 로드 오류: {e}")
+
+    universe = sorted(combined)
+    print(f"[유니버스 로드 완료] 총 {len(universe)}종목 (S&P 500 + 나스닥 100 + S&P 400)")
+    return universe
 
 def calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     delta = series.diff()
@@ -68,7 +103,7 @@ def calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     return 100 - (100 / (1 + rs))
 
 def filter_candidates(universe: list[str], mode: str, top_n: int = 15) -> list[str]:
-    """[1번 봇] 국면에 맞춰 500여 종목을 5초 만에 일괄 스캔 (추세장: +1.5% 이상 양봉 RVOL / 횡보장: 과매도 RSI)"""
+    """[1번 봇] 900여 종목 일괄 스캔: 최소 변동성(ATR>=2.5%) + 유동성($50M) + 국면별 1차 필터"""
     try:
         data = yf.download(universe, period="35d", interval="1d", group_by="ticker", progress=False, threads=True)
         candidates = []
@@ -77,6 +112,21 @@ def filter_candidates(universe: list[str], mode: str, top_n: int = 15) -> list[s
             try:
                 df = data[ticker].dropna()
                 if len(df) < 21:
+                    continue
+
+                # [공통 필터 1] 유동성: 최근 20일 평균 거래대금 5,000만 달러 이상
+                avg_dollar_vol = (df["Close"].iloc[-21:-1] * df["Volume"].iloc[-21:-1]).mean()
+                if pd.isna(avg_dollar_vol) or avg_dollar_vol < MIN_AVG_DOLLAR_VOL:
+                    continue
+
+                # [공통 필터 2] 변동성: 14일 ATR이 현재가의 2.5% 이상 (거북이 종목 제거)
+                high_low = df["High"] - df["Low"]
+                high_close = (df["High"] - df["Close"].shift()).abs()
+                low_close = (df["Low"] - df["Close"].shift()).abs()
+                tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+                atr14 = tr.rolling(14).mean().iloc[-1]
+                close = df["Close"].iloc[-1]
+                if pd.isna(atr14) or close <= 0 or (atr14 / close) * 100 < MIN_ATR_PCT:
                     continue
 
                 if mode == "TREND":
@@ -103,7 +153,6 @@ def filter_candidates(universe: list[str], mode: str, top_n: int = 15) -> list[s
                     sma20 = df["Close"].rolling(20).mean().iloc[-1]
                     std20 = df["Close"].rolling(20).std().iloc[-1]
                     bb_lower = sma20 - (2 * std20)
-                    close = df["Close"].iloc[-1]
                     if not pd.isna(rsi) and rsi <= 38 and close <= bb_lower * 1.01:
                         candidates.append((ticker, rsi))
             except Exception:
@@ -111,7 +160,7 @@ def filter_candidates(universe: list[str], mode: str, top_n: int = 15) -> list[s
 
         candidates.sort(key=lambda x: x[1], reverse=(mode == "TREND"))
         selected = [t[0] for t in candidates[:top_n]]
-        print(f"[1차 필터 완료 - {mode}] 전체 {len(universe)}종목 중 상위 {len(selected)}개 추출: {selected}")
+        print(f"[1차 정예 필터 완료 - {mode}] 전체 {len(universe)}종목 중 상위 {len(selected)}개 추출: {selected}")
         return selected
     except Exception as e:
         print(f"일괄 다운로드 오류: {e}")
@@ -265,7 +314,7 @@ def check_event_risk_with_llm(ticker: str) -> tuple[bool, str]:
 
 def main():
     now_str = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
-    print(f"[{now_str}] V3 듀얼 모드 영구기관 스캐너 가동 시작")
+    print(f"[{now_str}] V4 확장 영구기관 스캐너 가동 시작")
 
     mode, regime_msg = check_market_regime()
     print(f"[시장 국면] {mode} - {regime_msg}")
@@ -286,11 +335,11 @@ def main():
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
         mode_name = "상승·전환장 (10 EMA 눌림목)" if mode == "TREND" else "횡보·혼조장 (과매도 평균회귀)"
         send_telegram(
-            f"✅ *[V3 듀얼 모드 봇 정상 가동]*\n"
+            f"✅ *[V4 확장 영구기관 봇 정상 가동]*\n"
             f"• 현재 국면: `{regime_msg}`\n"
             f"• 가동 전략: *{mode_name}*\n"
-            f"• 스캔 모수: `{len(universe)}종목` (S&P 500)\n"
-            f"• 1차 추출: `{', '.join(candidates[:8]) if candidates else '조건 충족 없음'}`"
+            f"• 스캔 모수: `{len(universe)}종목` (S&P500 + NDX100 + S&P400)\n"
+            f"• 1차 정예(ATR≥{MIN_ATR_PCT}%): `{', '.join(candidates[:8]) if candidates else '조건 충족 없음'}`"
         )
 
     found_count = 0
