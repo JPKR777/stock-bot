@@ -68,7 +68,7 @@ def calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     return 100 - (100 / (1 + rs))
 
 def filter_candidates(universe: list[str], mode: str, top_n: int = 15) -> list[str]:
-    """[1번 봇] 국면에 맞춰 500여 종목을 5초 만에 일괄 스캔 (추세장: 양봉 RVOL / 횡보장: 과매도 RSI)"""
+    """[1번 봇] 국면에 맞춰 500여 종목을 5초 만에 일괄 스캔 (추세장: +1.5% 이상 양봉 RVOL / 횡보장: 과매도 RSI)"""
     try:
         data = yf.download(universe, period="35d", interval="1d", group_by="ticker", progress=False, threads=True)
         candidates = []
@@ -88,10 +88,12 @@ def filter_candidates(universe: list[str], mode: str, top_n: int = 15) -> list[s
                     for _, row in recent.iterrows():
                         rvol = row["Volume"] / avg_vol_20
                         c_range = row["High"] - row["Low"]
-                        if c_range <= 0:
+                        if c_range <= 0 or row["Open"] <= 0:
                             continue
                         c_pos = (row["Close"] - row["Low"]) / c_range
-                        if rvol >= 1.4 and row["Close"] > row["Open"] and c_pos >= 0.5:
+                        body_gain = (row["Close"] - row["Open"]) / row["Open"]
+                        # RVOL 1.4배 이상 + 시가 대비 +1.5% 이상 상승 + 캔들 상위 50% 마감
+                        if rvol >= 1.4 and body_gain >= 0.015 and c_pos >= 0.5:
                             max_bull_rvol = max(max_bull_rvol, rvol)
                     if max_bull_rvol >= 1.4:
                         candidates.append((ticker, max_bull_rvol))
