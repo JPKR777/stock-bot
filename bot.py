@@ -19,27 +19,30 @@ MAX_POSITION_PCT = 30.0    # 단일 종목 최대 투입 비중 상한 (%)
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 def check_market_regime() -> tuple[str, str]:
-    """[0번 봇] SPY, QQQ, VIX 기반 3단계 국면 자동 판별 (TREND / RANGE / CASH)"""
+    """[0번 봇] 절대값 배제 — 지수 추세 + VIX 상대 추세(20일선 대비) 기반 전 국면 판별"""
     try:
         spy = yf.Ticker("SPY").history(period="60d", interval="1d")
         qqq = yf.Ticker("QQQ").history(period="60d", interval="1d")
-        vix_df = yf.Ticker("^VIX").history(period="10d", interval="1d")
+        vix_df = yf.Ticker("^VIX").history(period="30d", interval="1d")
 
         spy_c, spy_20, spy_50 = spy["Close"].iloc[-1], spy["Close"].rolling(20).mean().iloc[-1], spy["Close"].rolling(50).mean().iloc[-1]
         qqq_c, qqq_20, qqq_50 = qqq["Close"].iloc[-1], qqq["Close"].rolling(20).mean().iloc[-1], qqq["Close"].rolling(50).mean().iloc[-1]
-        vix = round(vix_df["Close"].iloc[-1], 2)
 
-        info = f"SPY({'20↑' if spy_c > spy_20 else '20↓'}) / QQQ({'20↑' if qqq_c > qqq_20 else '20↓'}) / VIX: {vix}"
+        vix_c = round(vix_df["Close"].iloc[-1], 2)
+        vix_20 = round(vix_df["Close"].rolling(20).mean().iloc[-1], 2)
+        vix_expanding = vix_c > vix_20  # True면 공포 확대, False면 공포 진정(축소)
 
-        # 1. 하락·공포장: 두 지수 모두 50일선 이탈 OR VIX 28 이상
-        if (spy_c < spy_50 and qqq_c < qqq_50) or vix >= 28.0:
-            return "CASH", f"하락·공포장 ({info})"
+        info = f"SPY({'20↑' if spy_c > spy_20 else '20↓'}) / QQQ({'20↑' if qqq_c > qqq_20 else '20↓'}) / VIX:{vix_c}({'확대' if vix_expanding else '진정'})"
 
-        # 2. 상승 추세장: 두 지수 모두 20일선 위 AND VIX 22 미만
-        if spy_c > spy_20 and qqq_c > qqq_20 and vix < 22.0:
-            return "TREND", f"상승 추세장 ({info})"
+        # 1. 하락·공포장: 두 지수 모두 50일선 아래 AND VIX가 20일선 위로 확대 중일 때만 차단
+        if spy_c < spy_50 and qqq_c < qqq_50 and vix_expanding:
+            return "CASH", f"하락·공포 확대 ({info})"
 
-        # 3. 그 외: 횡보·혼조장 (평균 회귀 모드)
+        # 2. 상승·바닥전환장: 지수 중 하나라도 20일선 위 AND VIX가 20일선 아래로 진정 중
+        if (spy_c > spy_20 or qqq_c > qqq_20) and not vix_expanding:
+            return "TREND", f"상승·전환장 ({info})"
+
+        # 3. 그 외: 횡보·혼조장 (과매도 평균 회귀 모드)
         return "RANGE", f"횡보·혼조장 ({info})"
     except Exception as e:
         print(f"시장 레짐 확인 오류: {e}")
@@ -99,13 +102,11 @@ def filter_candidates(universe: list[str], mode: str, top_n: int = 15) -> list[s
                     std20 = df["Close"].rolling(20).std().iloc[-1]
                     bb_lower = sma20 - (2 * std20)
                     close = df["Close"].iloc[-1]
-                    # RSI 38 이하이면서 볼린저밴드 하단 부근(+1% 이내) 과매도 종목 추출
                     if not pd.isna(rsi) and rsi <= 38 and close <= bb_lower * 1.01:
                         candidates.append((ticker, rsi))
             except Exception:
                 continue
 
-        # 추세장은 RVOL 높은 순, 횡보장은 RSI 낮은 순(과매도 심한 순) 정렬
         candidates.sort(key=lambda x: x[1], reverse=(mode == "TREND"))
         selected = [t[0] for t in candidates[:top_n]]
         print(f"[1차 필터 완료 - {mode}] 전체 {len(universe)}종목 중 상위 {len(selected)}개 추출: {selected}")
@@ -133,7 +134,6 @@ def check_technical_setup(ticker: str, mode: str) -> dict | None:
         if len(df_daily) < (50 if mode == "TREND" else 200):
             return None
 
-        # 공통 지표: 14일 ATR, 20SMA
         high_low = df_daily["High"] - df_daily["Low"]
         high_close = (df_daily["High"] - df_daily["Close"].shift()).abs()
         low_close = (df_daily["Low"] - df_daily["Close"].shift()).abs()
@@ -202,7 +202,6 @@ def check_technical_setup(ticker: str, mode: str) -> dict | None:
             rsi = calc_rsi(df_daily["Close"], 14).iloc[-1]
             sma20 = latest["SMA20"]
 
-            # 장기 우상향(200일선 위) 유지 + 20일선(평균가)까지 손익비 최소 1.5R 이상 확보
             if not (price > sma200):
                 return None
             reward_r = (sma20 - price) / risk
@@ -283,7 +282,7 @@ def main():
     candidates = filter_candidates(universe, mode=mode, top_n=15)
 
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-        mode_name = "추세장 (10 EMA 눌림목)" if mode == "TREND" else "횡보장 (과매도 평균회귀)"
+        mode_name = "상승·전환장 (10 EMA 눌림목)" if mode == "TREND" else "횡보·혼조장 (과매도 평균회귀)"
         send_telegram(
             f"✅ *[V3 듀얼 모드 봇 정상 가동]*\n"
             f"• 현재 국면: `{regime_msg}`\n"
