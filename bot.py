@@ -16,7 +16,7 @@ TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
 RISK_PER_TRADE_PCT = 1.5        # 1회 매매당 총 시드 대비 최대 손실 허용치 (%)
 MAX_POSITION_PCT = 30.0         # 단일 종목 최대 투입 비중 상한 (%)
-MIN_ATR_PCT = 2.5               # 최소 일일 변동성 (ATR%) — 2.5% 미만 저변동성 종목 배제
+MIN_ATR_PCT = 3.5               # 최소 일일 변동성 (ATR%) — 2.5% 미만 저변동성 종목 배제
 MIN_AVG_DOLLAR_VOL = 50_000_000 # 최소 일평균 거래대금 (5,000만 달러 이상)
 
 client = genai.Client(api_key=GEMINI_API_KEY)
