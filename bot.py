@@ -1,5 +1,6 @@
 import os
-import json
+import re
+import urllib.request
 import requests
 import yfinance as yf
 import pandas as pd
@@ -14,11 +15,35 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
-# 감시할 섹터 주도주 후보군 (스마트폰에서 이 줄만 수정하면 감시 종목 변경)
-WATCHLIST = ["AVGO", "NVDA", "TSM", "MRVL", "ARM", "MSFT", "META", "AMZN"]
+# Finviz 스크리너 자동 추출 실패 시 사용할 예비 주도주 리스트
+FALLBACK_WATCHLIST = ["AVGO", "NVDA", "TSM", "MRVL", "ARM", "MSFT", "META", "AMZN"]
 # ==========================================
 
 client = genai.Client(api_key=GEMINI_API_KEY)
+
+def get_finviz_candidates(limit: int = 10) -> list[str]:
+    """[1번 봇] Finviz 스크리너에서 실시간 수급 주도주 티커 자동 수집"""
+    # 조건: 평균거래량 2M 이상, RVOL 1.5 이상, 주가 $20 이상, 20·50일선 위, 주간 상승, 거래량 순 정렬
+    url = (
+        "https://finviz.com/screener.ashx?v=111"
+        "&f=sh_avgvol_o2000,sh_price_o20,sh_relvol_o1.5,ta_perf_1wup,ta_sma20_pa,ta_sma50_pa"
+        "&o=-volume"
+    )
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    }
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        html = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", errors="ignore")
+        # Finviz 테이블 내 티커 링크 추출
+        tickers = re.findall(r'quote\.ashx\?t=([A-Z]{1,5})&', html)
+        unique_tickers = list(dict.fromkeys(tickers))
+        if unique_tickers:
+            print(f"[Finviz 자동 스캔 완료] 상위 후보군: {unique_tickers[:limit]}")
+            return unique_tickers[:limit]
+    except Exception as e:
+        print(f"Finviz 스크래핑 일시 오류 (예비 리스트 사용): {e}")
+    return FALLBACK_WATCHLIST
 
 def send_telegram(msg: str):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
@@ -29,6 +54,7 @@ def send_telegram(msg: str):
         print(f"텔레그램 전송 오류: {e}")
 
 def check_technical_setup(ticker: str) -> dict | None:
+    """[2번 봇] 수급(RVOL) + 10 EMA 눌림목 및 1시간봉 지지 반등 검증"""
     try:
         stock = yf.Ticker(ticker)
         df_daily = stock.history(period="60d", interval="1d")
@@ -60,7 +86,6 @@ def check_technical_setup(ticker: str) -> dict | None:
         if -0.8 <= distance_pct <= 1.5:
             df_1h = stock.history(period="5d", interval="1h")
             last_1h = df_1h.iloc[-1]
-            # 1시간봉 기준 지지 반등 양봉 확인
             if last_1h["Close"] >= last_1h["Open"]:
                 return {
                     "ticker": ticker,
@@ -78,6 +103,7 @@ def check_technical_setup(ticker: str) -> dict | None:
         return None
 
 def check_event_risk_with_llm(ticker: str) -> tuple[bool, str]:
+    """[3번 봇] 제미나이 API + 실시간 구글 검색으로 향후 5일 내 이벤트 리스크 검증"""
     prompt = f"""
     당신은 미국 주식 단기 스윙 트레이딩 리스크 매니저입니다.
     오늘 날짜 기준으로 향후 5거래일 이내에 '{ticker}' 종목에 영향을 줄 아래 리스크가 있는지 실시간 검색으로 확인하세요:
@@ -107,8 +133,10 @@ def check_event_risk_with_llm(ticker: str) -> tuple[bool, str]:
         return False, f"LLM 검증 오류: {e}"
 
 def main():
-    print(f"[{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}] 스캔 시작")
-    for ticker in WATCHLIST:
+    print(f"[{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}] 자동 스크리닝 & 스캔 시작")
+    watchlist = get_finviz_candidates(limit=10)
+
+    for ticker in watchlist:
         setup = check_technical_setup(ticker)
         if setup:
             print(f"[{ticker}] 10 EMA 눌림목 포착 -> 이벤트 리스크 검증 중...")
