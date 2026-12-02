@@ -2,7 +2,7 @@ name: US Swing Trading Bot V6
 
 on:
   schedule:
-    # 미국 정규장 1시간봉 마감 직후 매시 35분 실행 (서머타임·겨울시간 모두 커버)
+    # 이 미국 정규장 1시간봉 마감 직후 매시 35분 실행 (서머타임·겨울시간 모두 커버)
     - cron: '35 13-21 * * 1-5'
   workflow_dispatch:
 
