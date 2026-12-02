@@ -1,15 +1,17 @@
-name: Hybrid Trading Bot
+name: US Swing Trading Bot V6
 
 on:
   schedule:
-    - cron: '*/15 14-21 * * 1-5'
+    # 미국 정규장 1시간봉 마감 직후 매시 35분 실행 (서머타임·겨울시간 모두 커버)
+    - cron: '35 13-21 * * 1-5'
   workflow_dispatch:
 
 jobs:
-  scan:
+  run-bot:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout code
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up Python
@@ -18,9 +20,11 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install yfinance pandas requests google-genai
+        run: |
+          pip install --upgrade pip
+          pip install yfinance pandas requests lxml google-genai
 
-      - name: Run Trading Bot
+      - name: Run trading bot
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
